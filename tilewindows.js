@@ -182,18 +182,171 @@ end tell`;
     .filter((w) => w.app && !Number.isNaN(w.x));
 }
 
+// ─── Phase 1: Launch ─────────────────────────────────────────────────
+
 /**
- * Activate an app and position one or more of its windows.
- *
- * Instead of generating N separate code blocks per target, we pass the data
- * as parallel AppleScript lists and loop over them in two passes:
- *   Pass 1 — match targets that have an index hint to that specific window.
- *   Pass 2 — assign remaining targets to the first unused standard window.
+ * Launch an app in the background without stealing focus.
+ * Uses `open -g` which opens without bringing to front.
+ * NOTE: We intentionally do NOT use `-j` (launch hidden) because that
+ * puts apps into a hidden state where their windows exist but are
+ * invisible, and System Events positioning alone won't un-hide them.
+ * If the app is already running this is a no-op.
  */
-async function applyWindowsForApp(app, targets) {
+function launchAppInBackground(app) {
+  return new Promise((resolve) => {
+    // -g = don't bring to foreground
+    // -a = application name
+    execFile("open", ["-g", "-a", app], { timeout: 10_000 }, (err) => {
+      // Resolve even on error — the app might already be running.
+      // We'll handle missing windows later.
+      if (err) {
+        console.log(`  … ${app} — launch hint failed (may already be running)`);
+      }
+      resolve();
+    });
+  });
+}
+
+// ─── Phase 2: Ensure windows exist ──────────────────────────────────
+
+/**
+ * Wait for an app's process to appear in System Events and ensure it has
+ * at least one window. If the app is running with zero windows, we ask
+ * it to open a new one (via `open -a` reopen event, then scripting
+ * fallbacks like `reopen`, `make new viewer window`, `make new document`).
+ *
+ * Returns the number of windows found, or 0 if we gave up.
+ * Never activates/focuses the app.
+ */
+async function ensureAppHasWindows(app) {
+  // Fast path: immediately check if the process already has windows.
+  // Uses a single cheap `count of windows` call — no per-window attribute checks.
+  const quickCheck = `
+tell application "System Events"
+  if exists process "${escapeAS(app)}" then
+    tell process "${escapeAS(app)}"
+      return (count of windows) as integer
+    end tell
+  end if
+  return -1
+end tell`;
+
+  let windowCount;
+  try {
+    windowCount = parseInt(await runOSA(quickCheck, 3_000), 10);
+  } catch {
+    windowCount = -1;
+  }
+
+  // Already has windows — nothing to do
+  if (windowCount > 0) return windowCount;
+
+  // Process exists but no windows, or process not found yet — poll briefly
+  if (windowCount <= 0) {
+    const pollScript = `
+tell application "System Events"
+  repeat 12 times
+    if exists process "${escapeAS(app)}" then
+      tell process "${escapeAS(app)}"
+        set wc to count of windows
+        if wc > 0 then return wc
+      end tell
+    end if
+    delay 0.25
+  end repeat
+  if exists process "${escapeAS(app)}" then
+    return 0
+  else
+    return -1
+  end if
+end tell`;
+
+    try {
+      windowCount = parseInt(await runOSA(pollScript, 6_000), 10);
+    } catch {
+      windowCount = -1;
+    }
+  }
+
+  if (windowCount > 0) return windowCount;
+  if (windowCount === -1) {
+    // Process never appeared — retry launch
+    console.log(`  … ${app} — process not found, retrying launch`);
+    await launchAppInBackground(app);
+    await new Promise((r) => setTimeout(r, 1_000));
+    try {
+      windowCount = parseInt(await runOSA(quickCheck, 3_000), 10);
+    } catch {
+      return 0;
+    }
+    if (windowCount > 0) return windowCount;
+  }
+
+  // App is running but has zero windows — try to create one.
+  console.log(`  … ${app} — running but no windows, requesting new window`);
+
+  // `open -a` sends the reopen Apple Event — the most reliable way
+  // to get an app to show a window.
+  await new Promise((resolve) => {
+    execFile("open", ["-a", app], { timeout: 5_000 }, () => resolve());
+  });
+
+  // Also try scripting approaches in parallel
+  const newWindowScript = `
+try
+  tell application "${escapeAS(app)}"
+    try
+      reopen
+    end try
+    try
+      make new viewer window
+    on error
+      try
+        make new document
+      end try
+    end try
+  end tell
+end try`;
+
+  try {
+    await runOSA(newWindowScript, 5_000);
+  } catch {
+    // Ignore
+  }
+
+  // Brief recheck — 4 iterations × 0.3s = ~1.2s max
+  const recheckScript = `
+tell application "System Events"
+  repeat 4 times
+    if exists process "${escapeAS(app)}" then
+      tell process "${escapeAS(app)}"
+        if (count of windows) > 0 then return (count of windows)
+      end tell
+    end if
+    delay 0.3
+  end repeat
+  return 0
+end tell`;
+
+  try {
+    return parseInt(await runOSA(recheckScript, 3_000), 10) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+// ─── Phase 3: Position windows (no activation) ──────────────────────
+
+/**
+ * Position one or more windows for a single app using System Events only.
+ * Does NOT call `activate` or steal focus at any point.
+ *
+ * Uses the same two-pass strategy (index hint, then first-unused) but
+ * operates entirely through System Events process references.
+ */
+async function positionWindowsForApp(app, targets) {
   if (!targets?.length) return;
 
-  // Build parallel lists for AppleScript
   const xs = [],
     ys = [],
     ws = [],
@@ -211,24 +364,21 @@ async function applyWindowsForApp(app, targets) {
   const asList = (arr) => `{${arr.join(", ")}}`;
 
   const script = `
-tell application "${escapeAS(app)}" to activate
-
 tell application "System Events"
   try
+    if not (exists process "${escapeAS(app)}") then return "no process"
+
     tell process "${escapeAS(app)}"
-      -- Wait for at least one window to appear (up to 20 seconds).
-      -- For already-running apps this exits immediately; for cold launches
-      -- it polls every 0.5s until the app has created a window.
-      repeat 40 times
-        if (count of windows) > 0 then exit repeat
-        delay 0.5
-      end repeat
+      -- Make sure the app is not hidden (it may have been launched
+      -- in a hidden state, or the user may have Cmd-H'd it).
+      try
+        set visible to true
+      end try
 
       set wins to every window
       set winCount to count of wins
-      if winCount is 0 then return
+      if winCount is 0 then return "no windows"
 
-      -- Data: parallel lists describing each target rect
       set tXs to ${asList(xs)}
       set tYs to ${asList(ys)}
       set tWs to ${asList(ws)}
@@ -236,7 +386,6 @@ tell application "System Events"
       set tIdx to ${asList(idxHints)}
       set tCount to count of tXs
 
-      -- Bookkeeping: track which windows and targets are spoken for
       set usedWin to {}
       repeat winCount times
         set end of usedWin to false
@@ -246,19 +395,22 @@ tell application "System Events"
         set end of assigned to false
       end repeat
 
-      -- Helper: check if window i is a standard window
-      -- (We'll inline this since AS doesn't have first-class functions)
+      -- We accept any window UNLESS it has a subrole we know is
+      -- non-positionable (floating panels, system dialogs, etc.).
+      -- Lenient so apps like Arc that use custom subroles work fine.
+      set skipRoles to {"AXFloatingWindow", "AXSystemFloatingWindow", "AXSystemDialog"}
 
       -- Pass 1: match by index hint
       repeat with t from 1 to tCount
         set idx to item t of tIdx
         if idx > 0 and idx ≤ winCount and (item idx of usedWin) is false then
           set win to item idx of wins
-          set isStd to true
+          set canUse to true
           try
-            if value of attribute "AXSubrole" of win is not "AXStandardWindow" then set isStd to false
+            set sr to value of attribute "AXSubrole" of win
+            if sr is in skipRoles then set canUse to false
           end try
-          if isStd then
+          if canUse then
             try
               set value of attribute "AXMinimized" of win to false
             end try
@@ -270,17 +422,18 @@ tell application "System Events"
         end if
       end repeat
 
-      -- Pass 2: assign unmatched targets to next unused standard window
+      -- Pass 2: assign unmatched targets to next unused positionable window
       repeat with t from 1 to tCount
         if (item t of assigned) is false then
           repeat with i from 1 to winCount
             if (item i of usedWin) is false then
               set win to item i of wins
-              set isStd to true
+              set canUse to true
               try
-                if value of attribute "AXSubrole" of win is not "AXStandardWindow" then set isStd to false
+                set sr to value of attribute "AXSubrole" of win
+                if sr is in skipRoles then set canUse to false
               end try
-              if isStd then
+              if canUse then
                 try
                   set value of attribute "AXMinimized" of win to false
                 end try
@@ -299,8 +452,14 @@ tell application "System Events"
 end tell`;
 
   try {
-    await runOSA(script, 30_000);
-    console.log(`  ✓ ${app} — ${targets.length} window(s)`);
+    const result = await runOSA(script, 30_000);
+    if (result === "no process") {
+      console.error(`  ✗ ${app} — process not running`);
+    } else if (result === "no windows") {
+      console.error(`  ✗ ${app} — no windows available to position`);
+    } else {
+      console.log(`  ✓ ${app} — ${targets.length} window(s)`);
+    }
   } catch (e) {
     console.error(`  ✗ ${app} — ${e.message}`);
   }
@@ -326,10 +485,32 @@ async function cmdApply(name) {
     byApp.get(item.app).push(item);
   }
 
-  // Launch and position all apps in parallel so a slow-launching app
-  // can't block the rest from being tiled.
   const apps = [...byApp.keys()];
-  const results = await Promise.allSettled(apps.map((app) => applyWindowsForApp(app, byApp.get(app))));
+
+  // ── Phase 1: Launch all apps in the background (parallel) ──
+  // Uses `open -g` so nothing steals focus from the current app.
+  console.log("  Phase 1/3: launching apps…");
+  await Promise.allSettled(apps.map((app) => launchAppInBackground(app)));
+
+  // ── Phase 2: Ensure every app has at least one window (parallel) ──
+  // For apps like Mail that may be running with zero windows, this will
+  // request a new window without stealing focus.
+  console.log("  Phase 2/3: ensuring windows exist…");
+  const windowCounts = await Promise.allSettled(apps.map((app) => ensureAppHasWindows(app)));
+
+  const noWindows = apps.filter((_, i) => {
+    const r = windowCounts[i];
+    return r.status === "rejected" || r.value === 0;
+  });
+  if (noWindows.length) {
+    console.log(`  ⚠ Could not get windows for: ${noWindows.join(", ")}`);
+  }
+
+  // ── Phase 3: Position all windows (parallel, no activation) ──
+  // Operates entirely through System Events — never calls `activate`,
+  // so no app steals focus from any other.
+  console.log("  Phase 3/3: positioning windows…");
+  const results = await Promise.allSettled(apps.map((app) => positionWindowsForApp(app, byApp.get(app))));
 
   const failed = apps.filter((_, i) => results[i].status === "rejected");
   if (failed.length) {
@@ -411,7 +592,7 @@ function cmdCompletions() {
     "",
     "_tilewindows() {",
     "  local -a commands layouts",
-    "  commands=(init apply get save list rm print path help)",
+    "  commands=(init get save list rm print path help)",
     "",
     "  if (( CURRENT == 2 )); then",
     '    layouts=("${(@f)$(tilewindows list 2>/dev/null)}")',
@@ -420,7 +601,7 @@ function cmdCompletions() {
     "      'layouts:layout:(${layouts[@]})'",
     "  elif (( CURRENT == 3 )); then",
     "    case ${words[2]} in",
-    "      apply|print|rm)",
+    "      print|rm)",
     '        layouts=("${(@f)$(tilewindows list 2>/dev/null)}")',
     "        _alternative 'layouts:layout:(${layouts[@]})'",
     "        ;;",
@@ -436,8 +617,7 @@ function cmdCompletions() {
 function cmdHelp() {
   console.log(`
 Usage:
-  tilewindows <layout>         Apply a layout (shorthand for "apply")
-  tilewindows apply <layout>   Apply a saved layout
+  tilewindows <layout>         Apply a saved layout
   tilewindows save <layout>    Save current windows to a named layout
   tilewindows get              Print current windows as JSON
   tilewindows list             List saved layouts
@@ -464,11 +644,11 @@ Config resolution (highest → lowest):
 
 // ─── CLI entry point ─────────────────────────────────────────────────
 
-const COMMANDS = new Set(["init", "apply", "get", "save", "list", "rm", "print", "path", "completions", "help"]);
+const COMMANDS = new Set(["init", "get", "save", "list", "rm", "print", "path", "completions", "help"]);
 const [, , rawCmd, rawArg] = process.argv;
 
 const command = COMMANDS.has(rawCmd) ? rawCmd : rawCmd === undefined ? "help" : "apply";
-const arg = command === "apply" && rawCmd !== "apply" ? rawCmd : rawArg;
+const arg = command === "apply" ? rawCmd : rawArg;
 
 (async () => {
   try {
